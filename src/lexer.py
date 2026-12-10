@@ -86,3 +86,57 @@ def tokenize(source: str, keywords=None):
 
     tokens.append(("EOF", ""))
     return tokens
+
+
+def translate_keywords(source: str, source_keywords=None, target_keywords=None):
+    source_aliases = _keyword_aliases(source_keywords)
+    target_aliases = _keyword_aliases(target_keywords)
+    tokenize(source, keywords=source_keywords)
+
+    target_spellings = {word: word for word in TRANSLATABLE_WORDS}
+    if target_keywords is not None:
+        target_spellings.update(
+            {
+                canonical: unicodedata.normalize("NFC", translated)
+                for canonical, translated in target_keywords.items()
+            }
+        )
+    target_reserved = {
+        spelling
+        for spelling, canonical in target_aliases.items()
+        if canonical in KEYWORDS
+    }
+
+    translated_source = []
+    pos = 0
+    while pos < len(source):
+        if source[pos] == '"':
+            match = TOKEN_RE.match(source, pos)
+            if match is None or match.lastgroup != "STRING":
+                raise ValueError(f"Unexpected character: {source[pos]}")
+            translated_source.append(match.group())
+            pos = match.end()
+            continue
+
+        if _identifier_start(source[pos]):
+            end = pos + 1
+            while end < len(source) and _identifier_continue(source[end]):
+                end += 1
+            original = source[pos:end]
+            normalized = unicodedata.normalize("NFC", original)
+            canonical = source_aliases.get(normalized)
+            if canonical is None and normalized in target_reserved:
+                raise ValueError(
+                    f"Cannot translate identifier {original!r}: it is a keyword "
+                    "in the target language"
+                )
+            translated_source.append(
+                target_spellings[canonical] if canonical is not None else original
+            )
+            pos = end
+            continue
+
+        translated_source.append(source[pos])
+        pos += 1
+
+    return "".join(translated_source)

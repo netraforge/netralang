@@ -1,7 +1,11 @@
 import html
+import subprocess
+import sys
 import threading
 import webbrowser
+from copy import deepcopy
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -9,8 +13,27 @@ import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 from src.interpreter import interpret
-from src.ide.settings import DEFAULT_SETTINGS, load_settings, save_settings
-from src.language_config import get_keyword_profile
+from src.ide.gist_sync import (
+    GitHubSyncError,
+    is_newer_timestamp,
+    make_settings_payload,
+    poll_for_access_token,
+    request_device_code,
+    sync_private_gist,
+    validate_synced_settings,
+)
+from src.ide.plugin_manager import PluginManager
+from src.ide.settings import (
+    DEFAULT_SETTINGS,
+    PROFILE_KEYS,
+    activate_profile,
+    load_settings,
+    mark_settings_modified,
+    save_profile,
+    save_settings,
+)
+from src.language_config import SUPPORTED_LANGUAGE_CODES, get_keyword_profile
+from src.lexer import translate_keywords
 
 DEFAULT_SOURCE = (
     "fn add(a, b) {\n"
@@ -18,6 +41,13 @@ DEFAULT_SOURCE = (
     "}\n\n"
     'print(add(20, 22));\n'
 )
+
+DEFAULT_SNIPPETS = {
+    "Function": "fn functionName(arg) {\n  return arg;\n}\n",
+    "If / Else": "if condition {\n  print(\"true\");\n} else {\n  print(\"false\");\n}\n",
+    "Let binding": "let value = 0;\n",
+    "Print": 'print("Hello, NetraLang!");\n',
+}
 
 THEMES = {
     "Netra Night (Default)": {
@@ -234,12 +264,22 @@ def build_preview_html(output):
     )
 
 
+def app_icon_path():
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root is None:
+        bundle_root = Path(__file__).resolve().parents[1]
+    return Path(bundle_root) / "assets" / "netraforge.ico"
+
+
 class NetraLangStudio:
     def __init__(self, root):
         self.root = root
-        self.root.title("NetraLang Studio")
+        self.root.title("NetraForge Studio — NetraLang")
         self.root.geometry("1320x860")
         self.root.minsize(900, 600)
+        icon = app_icon_path()
+        if sys.platform == "win32" and icon.is_file():
+            self.root.iconbitmap(default=str(icon))
         self.style = ttk.Style(root)
         self.style.theme_use("clam")
 
@@ -247,15 +287,21 @@ class NetraLangStudio:
         self.workspace = Path.cwd()
         self.active_server = None
         self.server_thread = None
+        self.github_token = None
+        self.sync_running = False
+        self.closing = False
         try:
             self.settings = load_settings()
         except (OSError, ValueError) as exc:
-            self.settings = dict(DEFAULT_SETTINGS)
+            self.settings = deepcopy(DEFAULT_SETTINGS)
             messagebox.showwarning(
                 "Studio Settings",
                 f"Could not load saved settings. Defaults will be used.\n\n{exc}",
                 parent=root,
             )
+        configured_workspace = self.settings.get("workspace")
+        if configured_workspace and Path(configured_workspace).is_dir():
+            self.workspace = Path(configured_workspace).resolve()
         if self.settings["theme"] not in THEMES and self.settings["theme"] != "Custom":
             self.settings["theme"] = DEFAULT_SETTINGS["theme"]
         selected_theme = self.settings["theme"]
@@ -278,6 +324,11 @@ class NetraLangStudio:
         self.root.bind("<Control-Shift-S>", lambda _event: self.save_as())
         self.root.bind("<Control-n>", lambda _event: self.new_file())
         self.root.bind("<Control-o>", lambda _event: self.open_file())
+        self.root.bind("<Control-a>", lambda _event: self._shortcut_action(self.select_all))
+        self.root.bind("<Control-f>", lambda _event: self.find())
+        self.root.bind("<F5>", self._run_shortcut)
+        self.root.bind("<Control-comma>", lambda _event: self.show_settings())
+        self.root.bind("<Control-space>", lambda _event: self.show_snippets())
 
         self.new_file(content=DEFAULT_SOURCE)
         self.set_workspace(self.workspace)
@@ -296,6 +347,8 @@ class NetraLangStudio:
                     ("Save", self.save_current),
                     ("Save As...", self.save_as),
                     None,
+                    ("Restart Studio...", self.restart_studio),
+                    None,
                     ("Exit", self.close),
                 ],
             ),
@@ -307,6 +360,7 @@ class NetraLangStudio:
                     None,
                     ("Find...", self.find),
                     ("Select All", self.select_all),
+                    ("Code Snippets...", self.show_snippets),
                 ],
             ),
             (
@@ -318,10 +372,17 @@ class NetraLangStudio:
                 ],
             ),
             (
+                "Language",
+                [
+                    ("Language Lens...", self.show_language_lens),
+                ],
+            ),
+            (
                 "View",
                 [
                     ("Toggle Preview", self.toggle_preview),
                     ("Dashboard", self.show_dashboard),
+                    ("Extensions...", self.show_extensions),
                 ],
             ),
             (
@@ -351,6 +412,7 @@ class NetraLangStudio:
             (
                 "Help",
                 [
+                    ("Keyboard Shortcuts", self.show_keyboard_shortcuts),
                     ("About NetraLang Studio", self.show_about),
                 ],
             ),
@@ -402,6 +464,16 @@ class NetraLangStudio:
         )
         self.theme_picker.pack(side="left", padx=4)
         self.theme_picker.bind("<<ComboboxSelected>>", self.change_theme)
+        ttk.Button(
+            header_right,
+            text="Snippets",
+            command=self.show_snippets,
+        ).pack(side="left", padx=4)
+        ttk.Button(
+            header_right,
+            text="Extensions",
+            command=self.show_extensions,
+        ).pack(side="left", padx=4)
 
         workspace = ttk.Panedwindow(self.root, orient="horizontal")
         workspace.pack(fill="both", expand=True, padx=8, pady=(0, 6))
@@ -640,6 +712,10 @@ class NetraLangStudio:
 
     def set_workspace(self, path):
         self.workspace = Path(path).resolve()
+        workspace_value = str(self.workspace)
+        if self.settings.get("workspace") != workspace_value:
+            self.settings["workspace"] = workspace_value
+            self._save_preferences(syncable_changed=False)
         self.workspace_label.configure(text=self.workspace.name or str(self.workspace))
         self.explorer.delete(*self.explorer.get_children())
         root_item = self.explorer.insert(
@@ -753,6 +829,94 @@ class NetraLangStudio:
         if self.source_mode.get() == "English keywords":
             return "en"
         return self.language.get()
+
+    def show_language_lens(self):
+        if self._current_document() is None:
+            messagebox.showinfo(
+                "Language Lens",
+                "Open or create a source file before translating its keywords.",
+                parent=self.root,
+            )
+            return
+
+        source_language = self._selected_language()
+        default_target = next(
+            language
+            for language in SUPPORTED_LANGUAGE_CODES
+            if language != source_language
+        )
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Language Lens")
+        dialog.geometry("430x205")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        content = ttk.Frame(dialog, padding=18)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text=f"Translate keywords from {source_language} to:",
+            style="Section.TLabel",
+        ).pack(anchor="w")
+        target_language = tk.StringVar(dialog, value=default_target)
+        picker = ttk.Combobox(
+            content,
+            textvariable=target_language,
+            values=SUPPORTED_LANGUAGE_CODES,
+            state="readonly",
+            width=12,
+        )
+        picker.pack(anchor="w", pady=(8, 10))
+        ttk.Label(
+            content,
+            text="Identifiers and text inside quotes are kept unchanged.",
+            wraplength=390,
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+        buttons = ttk.Frame(content)
+        buttons.pack(side="bottom", fill="x", pady=(14, 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+
+        def apply_translation():
+            if self.translate_code_to(target_language.get()):
+                dialog.destroy()
+
+        ttk.Button(
+            buttons,
+            text="Translate",
+            command=apply_translation,
+            style="Accent.TButton",
+        ).pack(side="right", padx=(0, 8))
+        dialog.bind("<Return>", lambda _event: apply_translation())
+        picker.focus_set()
+
+    def translate_code_to(self, target_language):
+        document = self._current_document()
+        if document is None:
+            return False
+
+        source_language = self._selected_language()
+        editor = document["editor"]
+        source = editor.get("1.0", "end-1c")
+        try:
+            translated = translate_keywords(
+                source,
+                source_keywords=get_keyword_profile(source_language),
+                target_keywords=get_keyword_profile(target_language),
+            )
+        except (TypeError, ValueError) as exc:
+            messagebox.showerror("Language Lens", str(exc), parent=self.root)
+            self.status.set("Keyword translation failed")
+            return False
+
+        if translated != source:
+            editor.delete("1.0", "end")
+            editor.insert("1.0", translated)
+        self.language.set(target_language)
+        self.source_mode.set("Use profile")
+        self._language_changed()
+        self.status.set(f"Language Lens: {source_language} → {target_language}")
+        return True
 
     def _execute_source(self):
         document = self._current_document()
@@ -897,7 +1061,7 @@ class NetraLangStudio:
             title="Choose accent color",
         )[1]
         if not selected:
-            return
+            return False
         self.custom_colors = dict(self.colors)
         self.custom_colors["accent"] = selected
         self.custom_colors["accent_active"] = selected
@@ -908,12 +1072,13 @@ class NetraLangStudio:
         self.settings["custom_accent"] = selected
         self._save_preferences()
         self.status.set("Custom theme applied")
+        return True
 
     def show_settings(self):
         dialog = tk.Toplevel(self.root)
         dialog.title("NetraLang Studio Settings")
-        dialog.geometry("440x420")
-        dialog.resizable(False, False)
+        dialog.geometry("570x740")
+        dialog.minsize(540, 680)
         dialog.transient(self.root)
         dialog.grab_set()
 
@@ -925,8 +1090,10 @@ class NetraLangStudio:
 
         theme = tk.StringVar(dialog, value=self.theme_name.get())
         language = tk.StringVar(dialog, value=self.language.get())
+        profile = tk.StringVar(dialog, value=self.settings["active_profile"])
         font_size = tk.IntVar(dialog, value=self.settings["editor_font_size"])
         tab_width = tk.StringVar(dialog, value=str(self.settings["tab_width"]))
+        density = tk.StringVar(dialog, value=self.settings["layout_density"])
         word_wrap = tk.BooleanVar(dialog, value=self.settings["word_wrap"])
         auto_save = tk.BooleanVar(
             dialog,
@@ -936,6 +1103,82 @@ class NetraLangStudio:
             dialog,
             value=self.settings["show_status_bar"],
         )
+        snippets_enabled = tk.BooleanVar(
+            dialog,
+            value=self.settings["snippets_enabled"],
+        )
+        sync_enabled = tk.BooleanVar(
+            dialog,
+            value=self.settings["settings_sync_enabled"],
+        )
+        client_id = tk.StringVar(dialog, value=self.settings["github_client_id"])
+        gist_id = tk.StringVar(dialog, value=self.settings["github_gist_id"])
+
+        profile_row = ttk.Frame(content)
+        profile_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(profile_row, text="Profile").pack(side="left", padx=(0, 12))
+        profile_picker = ttk.Combobox(
+            profile_row,
+            textvariable=profile,
+            values=tuple(self.settings["profiles"]),
+            state="readonly",
+            width=22,
+        )
+        profile_picker.pack(side="left", padx=(0, 6))
+
+        def populate_profile_controls(profile_settings):
+            theme.set(profile_settings["theme"])
+            language.set(profile_settings["language"])
+            font_size.set(profile_settings["editor_font_size"])
+            tab_width.set(str(profile_settings["tab_width"]))
+            density.set(profile_settings["layout_density"])
+            word_wrap.set(profile_settings["word_wrap"])
+            auto_save.set(profile_settings["auto_save_before_run"])
+            show_status.set(profile_settings["show_status_bar"])
+            snippets_enabled.set(profile_settings["snippets_enabled"])
+
+        def load_selected_profile():
+            try:
+                loaded = activate_profile(self.settings, profile.get())
+            except ValueError as exc:
+                messagebox.showerror("Settings Profile", str(exc), parent=dialog)
+                return
+            populate_profile_controls(loaded)
+
+        def save_selected_profile():
+            selected = collect_settings()
+            if selected is None:
+                return
+            name = simpledialog.askstring(
+                "Save Profile",
+                "Profile name:",
+                initialvalue=profile.get(),
+                parent=dialog,
+            )
+            if not name:
+                return
+            try:
+                updated = save_profile(selected, name)
+            except ValueError as exc:
+                messagebox.showerror("Save Profile", str(exc), parent=dialog)
+                return
+            self.settings = updated
+            if not self._save_preferences():
+                return
+            profile_picker.configure(values=tuple(updated["profiles"]))
+            profile.set(self.settings["active_profile"])
+            self.status.set(f"Saved profile: {name}")
+
+        ttk.Button(
+            profile_row,
+            text="Load",
+            command=load_selected_profile,
+        ).pack(side="left", padx=2)
+        ttk.Button(
+            profile_row,
+            text="Save As...",
+            command=save_selected_profile,
+        ).pack(side="left", padx=2)
 
         controls = (
             ("Color theme", ttk.Combobox(
@@ -964,8 +1207,14 @@ class NetraLangStudio:
                 state="readonly",
                 width=8,
             )),
+            ("Layout density", ttk.Combobox(
+                content,
+                textvariable=density,
+                values=("Compact", "Comfortable", "Spacious"),
+                state="readonly",
+            )),
         )
-        for row, (label, control) in enumerate(controls, start=1):
+        for row, (label, control) in enumerate(controls, start=2):
             ttk.Label(content, text=label).grid(
                 row=row, column=0, sticky="w", pady=5, padx=(0, 16)
             )
@@ -975,22 +1224,54 @@ class NetraLangStudio:
             content,
             text="Wrap long editor lines",
             variable=word_wrap,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Checkbutton(
             content,
             text="Auto-save named files before running",
             variable=auto_save,
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Checkbutton(
             content,
             text="Show status bar",
             variable=show_status,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=4)
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Checkbutton(
+            content,
+            text="Enable code snippets",
+            variable=snippets_enabled,
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Checkbutton(
+            content,
+            text="Enable GitHub Gist settings sync",
+            variable=sync_enabled,
+        ).grid(row=11, column=0, columnspan=2, sticky="w", pady=3)
+
+        ttk.Label(content, text="GitHub OAuth App client ID").grid(
+            row=12, column=0, sticky="w", pady=4, padx=(0, 16)
+        )
+        ttk.Entry(content, textvariable=client_id).grid(
+            row=12, column=1, sticky="ew", pady=4
+        )
+        ttk.Label(content, text="Private Gist ID (blank creates one)").grid(
+            row=13, column=0, sticky="w", pady=4, padx=(0, 16)
+        )
+        ttk.Entry(content, textvariable=gist_id).grid(
+            row=13, column=1, sticky="ew", pady=4
+        )
+        ttk.Label(
+            content,
+            text=(
+                "Device sign-in uses GitHub's gist scope. Access tokens stay in "
+                "memory and are not written to settings."
+            ),
+            wraplength=500,
+            style="Muted.TLabel",
+        ).grid(row=14, column=0, columnspan=2, sticky="w", pady=(3, 5))
 
         buttons = ttk.Frame(content)
-        buttons.grid(row=8, column=0, columnspan=2, sticky="e", pady=(18, 0))
+        buttons.grid(row=15, column=0, columnspan=2, sticky="ew", pady=(14, 0))
 
-        def save_and_close():
+        def collect_settings():
             try:
                 selected_font_size = font_size.get()
             except (tk.TclError, ValueError):
@@ -999,8 +1280,9 @@ class NetraLangStudio:
                     "Editor font size must be a number from 8 to 32.",
                     parent=dialog,
                 )
-                return
-            selected = {
+                return None
+            selected = dict(self.settings)
+            selected.update({
                 "theme": theme.get(),
                 "custom_accent": (
                     self.settings["custom_accent"]
@@ -1010,13 +1292,45 @@ class NetraLangStudio:
                 "language": language.get(),
                 "editor_font_size": selected_font_size,
                 "tab_width": int(tab_width.get()),
+                "layout_density": density.get(),
                 "word_wrap": word_wrap.get(),
                 "auto_save_before_run": auto_save.get(),
                 "show_status_bar": show_status.get(),
-            }
-            if self.apply_settings(selected):
+                "snippets_enabled": snippets_enabled.get(),
+                "active_profile": profile.get(),
+                "settings_sync_enabled": sync_enabled.get(),
+                "github_client_id": client_id.get().strip(),
+                "github_gist_id": gist_id.get().strip(),
+            })
+            return selected
+
+        def save_and_close():
+            selected = collect_settings()
+            if selected is not None and self.apply_settings(selected):
                 dialog.destroy()
 
+        def save_and_sync():
+            selected = collect_settings()
+            if selected is None or not self.apply_settings(selected):
+                return
+            self.sync_now()
+
+        def save_and_restart():
+            selected = collect_settings()
+            if selected is not None and self.apply_settings(selected):
+                dialog.destroy()
+                self.restart_studio()
+
+        ttk.Button(
+            buttons,
+            text="Restart Studio",
+            command=save_and_restart,
+        ).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="Sync Now",
+            command=save_and_sync,
+        ).pack(side="left", padx=(8, 0))
         ttk.Button(
             buttons,
             text="Cancel",
@@ -1030,14 +1344,30 @@ class NetraLangStudio:
         ).pack(side="right")
         content.columnconfigure(1, weight=1)
 
-    def apply_settings(self, settings):
+    def apply_settings(self, settings, synchronize=True, modified_at=None):
         if settings["theme"] not in THEMES and settings["theme"] != "Custom":
             messagebox.showerror("Invalid setting", "Choose a listed theme.", parent=self.root)
             return False
         if settings["theme"] == "Custom" and not settings["custom_accent"]:
             settings["custom_accent"] = self.colors["accent"]
+        updated = dict(self.settings)
+        updated.update(settings)
+        updated["workspace"] = str(self.workspace)
         try:
-            save_settings(settings)
+            updated = save_profile(updated, updated["active_profile"])
+            syncable_changed = any(
+                updated[key] != self.settings[key] for key in PROFILE_KEYS
+            ) or (
+                updated["profiles"] != self.settings["profiles"]
+                or updated["custom_snippets"] != self.settings["custom_snippets"]
+            )
+            if modified_at is not None:
+                updated["last_modified"] = modified_at
+            elif syncable_changed:
+                updated = mark_settings_modified(updated)
+            else:
+                updated["last_modified"] = self.settings.get("last_modified")
+            save_settings(updated)
         except (OSError, ValueError) as exc:
             messagebox.showerror(
                 "Could not save settings",
@@ -1046,41 +1376,62 @@ class NetraLangStudio:
             )
             return False
 
-        self.settings = dict(settings)
-        self.theme_name.set(settings["theme"])
-        self.language.set(settings["language"])
-        if settings["theme"] == "Custom":
+        was_sync_enabled = self.settings["settings_sync_enabled"]
+        self.settings = updated
+        if was_sync_enabled and not updated["settings_sync_enabled"]:
+            self.github_token = None
+        self.theme_name.set(updated["theme"])
+        self.language.set(updated["language"])
+        if updated["theme"] == "Custom":
             self.colors = dict(THEMES["Netra Night (Default)"])
-            self.colors["accent"] = settings["custom_accent"]
-            self.colors["accent_active"] = settings["custom_accent"]
+            self.colors["accent"] = updated["custom_accent"]
+            self.colors["accent_active"] = updated["custom_accent"]
         else:
-            self.colors = dict(THEMES[settings["theme"]])
+            self.colors = dict(THEMES[updated["theme"]])
 
         for document in self.documents.values():
             editor = document["editor"]
             editor.configure(
-                font=("Consolas", settings["editor_font_size"]),
-                wrap="word" if settings["word_wrap"] else "none",
-                tabs=(settings["tab_width"] * settings["editor_font_size"],),
+                font=("Consolas", updated["editor_font_size"]),
+                wrap="word" if updated["word_wrap"] else "none",
+                tabs=(updated["tab_width"] * updated["editor_font_size"],),
             )
-        if settings["show_status_bar"]:
+        if updated["show_status_bar"]:
             if not self.status_bar.winfo_manager():
                 self.status_bar.pack(fill="x")
         else:
             self.status_bar.pack_forget()
         self.apply_theme()
         self.status.set("Settings saved")
+        if synchronize and updated["settings_sync_enabled"] and self.github_token:
+            self._schedule_gist_sync()
+        elif updated["settings_sync_enabled"] and not self.github_token:
+            self.status.set("Settings saved; use Sync Now to connect GitHub")
         return True
 
-    def _save_preferences(self):
+    def _save_preferences(self, syncable_changed=True):
         try:
-            save_settings(self.settings)
+            updated = save_profile(
+                self.settings,
+                self.settings["active_profile"],
+            )
+            if syncable_changed:
+                updated = mark_settings_modified(updated)
+            else:
+                updated["last_modified"] = self.settings.get("last_modified")
+            updated["workspace"] = str(self.workspace)
+            save_settings(updated)
+            self.settings = updated
         except (OSError, ValueError) as exc:
             messagebox.showerror(
                 "Could not save settings",
                 str(exc),
                 parent=self.root,
             )
+            return False
+        if self.settings["settings_sync_enabled"] and self.github_token:
+            self._schedule_gist_sync()
+        return True
 
     def _language_changed(self, _event=None):
         self.settings["language"] = self.language.get()
@@ -1097,11 +1448,183 @@ class NetraLangStudio:
     def _outdent_current_line(self):
         self.change_indent(-self.settings["tab_width"])
 
+    def sync_now(self):
+        if not self.settings["settings_sync_enabled"]:
+            messagebox.showinfo(
+                "Settings Sync",
+                "Turn on GitHub Gist settings sync in Studio Settings first.",
+                parent=self.root,
+            )
+            return
+        if not self.settings["github_client_id"].strip():
+            messagebox.showerror(
+                "Settings Sync",
+                "Enter the client ID for your GitHub OAuth App in Studio Settings.",
+                parent=self.root,
+            )
+            return
+        if self.sync_running:
+            self.status.set("Settings sync is already running")
+            return
+        if self.github_token:
+            self._start_gist_sync()
+        else:
+            self._start_device_authorization()
+
+    def _start_device_authorization(self):
+        self.sync_running = True
+        client_id = self.settings["github_client_id"]
+        self.status.set("Requesting GitHub device authorization")
+
+        def authorize():
+            try:
+                device = request_device_code(client_id)
+                if self.closing:
+                    return
+                self.root.after(0, self._show_device_code, device)
+                token = poll_for_access_token(client_id, device)
+                if not self.closing:
+                    self.root.after(0, self._complete_device_authorization, token)
+            except (GitHubSyncError, OSError, ValueError, KeyError) as exc:
+                if not self.closing:
+                    self.root.after(0, self._sync_failed, str(exc))
+
+        threading.Thread(target=authorize, daemon=True).start()
+
+    def _show_device_code(self, device):
+        self.status.set("Waiting for GitHub authorization")
+        webbrowser.open(device["verification_uri"])
+        messagebox.showinfo(
+            "Authorize NetraLang Studio",
+            "GitHub sign-in is waiting for approval.\n\n"
+            f"Open {device['verification_uri']} and enter this one-time code:\n\n"
+            f"{device['user_code']}\n\n"
+            "This code is temporary. Do not share it with anyone.",
+            parent=self.root,
+        )
+
+    def _complete_device_authorization(self, token):
+        if not self.settings["settings_sync_enabled"]:
+            self.sync_running = False
+            self.status.set("Settings sync is off")
+            return
+        self.github_token = token
+        self.sync_running = False
+        self._start_gist_sync()
+
+    def _start_gist_sync(self):
+        if (
+            self.sync_running
+            or not self.github_token
+            or not self.settings["settings_sync_enabled"]
+        ):
+            return
+        self.sync_running = True
+        settings_snapshot = deepcopy(self.settings)
+        token = self.github_token
+        payload = make_settings_payload(settings_snapshot)
+        self.status.set("Syncing Studio settings with GitHub Gist")
+
+        def sync():
+            try:
+                result = sync_private_gist(
+                    token,
+                    settings_snapshot["github_gist_id"],
+                    payload,
+                )
+                if not self.closing:
+                    self.root.after(0, self._finish_gist_sync, result)
+            except (GitHubSyncError, OSError, ValueError, KeyError) as exc:
+                if not self.closing:
+                    self.root.after(0, self._sync_failed, str(exc))
+
+        threading.Thread(target=sync, daemon=True).start()
+
+    def _finish_gist_sync(self, result):
+        self.sync_running = False
+        if not self.settings["settings_sync_enabled"]:
+            updated = deepcopy(self.settings)
+            updated["github_gist_id"] = result.gist_id
+            try:
+                save_settings(updated)
+            except (OSError, ValueError) as exc:
+                self._sync_failed(str(exc))
+                return
+            self.settings = updated
+            self.status.set("Settings sync is off")
+            return
+        current_timestamp = self.settings.get("last_modified")
+        if (
+            result.direction == "downloaded"
+            and current_timestamp
+            and is_newer_timestamp(current_timestamp, result.updated_at)
+        ):
+            updated = deepcopy(self.settings)
+            updated["github_gist_id"] = result.gist_id
+            try:
+                save_settings(updated)
+            except (OSError, ValueError) as exc:
+                self._sync_failed(str(exc))
+                return
+            self.settings = updated
+            self._schedule_gist_sync()
+            return
+        if result.direction == "downloaded":
+            try:
+                updated = validate_synced_settings(result.settings, self.settings)
+            except GitHubSyncError as exc:
+                self._sync_failed(str(exc))
+                return
+            updated["github_gist_id"] = result.gist_id
+            if not self.apply_settings(
+                updated,
+                synchronize=False,
+                modified_at=result.updated_at,
+            ):
+                return
+        else:
+            updated = deepcopy(self.settings)
+            updated["github_gist_id"] = result.gist_id
+            if not current_timestamp or not is_newer_timestamp(
+                current_timestamp,
+                result.updated_at,
+            ):
+                updated["last_modified"] = result.updated_at
+            try:
+                save_settings(updated)
+            except (OSError, ValueError) as exc:
+                self._sync_failed(str(exc))
+                return
+            self.settings = updated
+            if current_timestamp and is_newer_timestamp(
+                current_timestamp,
+                result.updated_at,
+            ):
+                self._schedule_gist_sync()
+                return
+        self.status.set(f"Settings {result.direction} to private Gist {result.gist_id}")
+        self._append_terminal(
+            f"Settings {result.direction} to private GitHub Gist {result.gist_id}."
+        )
+
+    def _sync_failed(self, error):
+        self.sync_running = False
+        if "HTTP 401" in error:
+            self.github_token = None
+        self.status.set("Settings sync failed")
+        messagebox.showerror("Settings Sync", error, parent=self.root)
+
+    def _schedule_gist_sync(self):
+        if self.settings["settings_sync_enabled"] and self.github_token and not self.closing:
+            self.root.after(300, self._start_gist_sync)
+
     def change_theme(self, _event=None):
         name = self.theme_name.get()
         if name == "Custom":
             if self.custom_colors is None:
-                self.customize_theme()
+                if not self.customize_theme():
+                    self.theme_name.set(self.settings["theme"])
+                    return
             else:
                 self.colors = dict(self.custom_colors)
                 self.apply_theme()
@@ -1121,6 +1644,19 @@ class NetraLangStudio:
         background = colors["background"]
         panel = colors["panel"]
         foreground = colors["foreground"]
+        density = {
+            "Compact": {"padding": (5, 2), "tab_padding": (7, 3), "rowheight": 19},
+            "Comfortable": {
+                "padding": (8, 5),
+                "tab_padding": (10, 5),
+                "rowheight": 23,
+            },
+            "Spacious": {
+                "padding": (12, 8),
+                "tab_padding": (14, 8),
+                "rowheight": 29,
+            },
+        }[self.settings["layout_density"]]
         self.root.configure(background=background)
         self.style.configure(".", background=background, foreground=foreground)
         self.style.configure("TFrame", background=background)
@@ -1146,7 +1682,7 @@ class NetraLangStudio:
             "TButton",
             background=panel,
             foreground=foreground,
-            padding=(8, 5),
+            padding=density["padding"],
             borderwidth=1,
         )
         self.style.map(
@@ -1158,7 +1694,7 @@ class NetraLangStudio:
             "Accent.TButton",
             background=colors["accent"],
             foreground="#ffffff",
-            padding=(8, 5),
+            padding=density["padding"],
         )
         self.style.map(
             "Accent.TButton",
@@ -1168,7 +1704,7 @@ class NetraLangStudio:
             "Browser.TButton",
             background="#087e9d",
             foreground="#ffffff",
-            padding=(8, 5),
+            padding=density["padding"],
         )
         self.style.map("Browser.TButton", background=[("active", "#0a9db7")])
         self.style.configure(
@@ -1180,7 +1716,7 @@ class NetraLangStudio:
             "TNotebook.Tab",
             background=panel,
             foreground=foreground,
-            padding=(10, 5),
+            padding=density["tab_padding"],
         )
         self.style.map(
             "TNotebook.Tab",
@@ -1192,7 +1728,7 @@ class NetraLangStudio:
             background=panel,
             fieldbackground=panel,
             foreground=foreground,
-            rowheight=23,
+            rowheight=density["rowheight"],
             bordercolor=colors["border"],
         )
         self.style.map(
@@ -1282,6 +1818,307 @@ class NetraLangStudio:
             "NetraLang Studio\nA small editor and runner for the NetraLang interpreter.",
             parent=self.root,
         )
+
+    def show_keyboard_shortcuts(self):
+        shortcuts = (
+            ("New file", "Ctrl+N"),
+            ("Open file", "Ctrl+O"),
+            ("Save", "Ctrl+S"),
+            ("Save as", "Ctrl+Shift+S"),
+            ("Select all", "Ctrl+A"),
+            ("Find", "Ctrl+F"),
+            ("Run current source", "Ctrl+Enter or F5"),
+            ("Open Settings", "Ctrl+,"),
+            ("Insert a code snippet", "Ctrl+Space"),
+            ("Indent current line or selection", "Tab (insert spaces) / Selection > Indent"),
+            ("Outdent current line or selection", "Shift+Tab / Selection > Outdent"),
+        )
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Keyboard Shortcuts")
+        dialog.geometry("520x390")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Keyboard Shortcuts", style="Brand.TLabel").pack(
+            anchor="w", pady=(0, 10)
+        )
+        table = ttk.Treeview(
+            frame,
+            columns=("action", "shortcut"),
+            show="headings",
+            height=len(shortcuts),
+        )
+        table.heading("action", text="Action")
+        table.heading("shortcut", text="Shortcut")
+        table.column("action", width=290, anchor="w")
+        table.column("shortcut", width=180, anchor="w")
+        for action, shortcut in shortcuts:
+            table.insert("", "end", values=(action, shortcut))
+        table.pack(fill="both", expand=True)
+        ttk.Button(frame, text="Close", command=dialog.destroy).pack(
+            anchor="e", pady=(10, 0)
+        )
+
+    def show_extensions(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("NetraLang Extensions")
+        dialog.geometry("720x440")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Installed Extensions", style="Brand.TLabel").pack(
+            anchor="w", pady=(0, 4)
+        )
+        ttk.Label(
+            frame,
+            text="Manifests are listed for inspection. Extension code is not executed.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 10))
+        table = ttk.Treeview(
+            frame,
+            columns=("version", "directory"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        table.heading("#0", text="Name")
+        table.heading("version", text="Version")
+        table.heading("directory", text="Directory")
+        table.column("#0", width=150, anchor="w")
+        table.column("version", width=90, anchor="w")
+        table.column("directory", width=400, anchor="w")
+        table.pack(fill="both", expand=True)
+        details = tk.StringVar(dialog, value="")
+        ttk.Label(frame, textvariable=details, wraplength=680).pack(
+            anchor="w", pady=(8, 0)
+        )
+        try:
+            extensions = PluginManager().discover()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Extension Discovery", str(exc), parent=dialog)
+            extensions = ()
+        for extension in extensions:
+            table.insert(
+                "",
+                "end",
+                iid=extension.name,
+                text=extension.name,
+                values=(extension.version, str(extension.directory)),
+            )
+
+        def show_selected(_event=None):
+            selection = table.selection()
+            if not selection:
+                details.set("")
+                return
+            selected = next(
+                (extension for extension in extensions if extension.name == selection[0]),
+                None,
+            )
+            if selected:
+                details.set(selected.description)
+
+        table.bind("<<TreeviewSelect>>", show_selected)
+        if not extensions:
+            details.set("No extensions with valid manifests were found.")
+        ttk.Button(frame, text="Close", command=dialog.destroy).pack(
+            anchor="e", pady=(10, 0)
+        )
+
+    def show_snippets(self):
+        if not self.settings["snippets_enabled"]:
+            messagebox.showinfo(
+                "Code Snippets",
+                "Code snippets are disabled in Studio Settings.",
+                parent=self.root,
+            )
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Code Snippets")
+        dialog.geometry("690x480")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Code Snippets", style="Brand.TLabel").pack(
+            anchor="w", pady=(0, 8)
+        )
+        split = ttk.Panedwindow(frame, orient="horizontal")
+        split.pack(fill="both", expand=True)
+        list_frame = ttk.Frame(split)
+        preview_frame = ttk.Frame(split)
+        split.add(list_frame, weight=1)
+        split.add(preview_frame, weight=2)
+        table = ttk.Treeview(list_frame, columns=("type",), show="tree headings")
+        table.heading("#0", text="Name")
+        table.heading("type", text="Type")
+        table.column("#0", width=145, anchor="w")
+        table.column("type", width=80, anchor="w")
+        table.pack(fill="both", expand=True)
+        preview = tk.Text(preview_frame, wrap="none", font=("Consolas", 10), height=12)
+        preview.pack(fill="both", expand=True)
+
+        def catalog():
+            return {**DEFAULT_SNIPPETS, **self.settings["custom_snippets"]}
+
+        def refresh():
+            existing = table.get_children()
+            if existing:
+                table.delete(*existing)
+            for name in sorted(catalog(), key=str.casefold):
+                source_type = "Custom" if name in self.settings["custom_snippets"] else "Built-in"
+                table.insert("", "end", iid=name, text=name, values=(source_type,))
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.configure(state="disabled")
+
+        def show_selected(_event=None):
+            selection = table.selection()
+            if not selection:
+                return
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("1.0", catalog()[selection[0]])
+            preview.configure(state="disabled")
+
+        def insert_selected():
+            selection = table.selection()
+            document = self._current_document()
+            if not selection or document is None:
+                return
+            document["editor"].insert("insert", catalog()[selection[0]])
+            document["editor"].focus_set()
+            self.status.set(f"Inserted snippet: {selection[0]}")
+            dialog.destroy()
+
+        def delete_selected():
+            selection = table.selection()
+            if not selection or selection[0] not in self.settings["custom_snippets"]:
+                return
+            del self.settings["custom_snippets"][selection[0]]
+            if not self._save_preferences():
+                return
+            refresh()
+
+        table.bind("<<TreeviewSelect>>", show_selected)
+        refresh()
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            buttons,
+            text="New Snippet...",
+            command=lambda: self.edit_snippet(refresh=refresh),
+        ).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="Edit Custom",
+            command=lambda: self.edit_snippet(
+                name=table.selection()[0]
+                if table.selection()
+                and table.selection()[0] in self.settings["custom_snippets"]
+                else None,
+                refresh=refresh,
+            ),
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            buttons,
+            text="Delete Custom",
+            command=delete_selected,
+        ).pack(side="left", padx=5)
+        ttk.Button(
+            buttons,
+            text="Close",
+            command=dialog.destroy,
+        ).pack(side="right")
+        ttk.Button(
+            buttons,
+            text="Insert",
+            style="Accent.TButton",
+            command=insert_selected,
+        ).pack(side="right", padx=5)
+
+    def edit_snippet(self, name=None, refresh=None):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Create Code Snippet")
+        dialog.geometry("560x420")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Snippet name").pack(anchor="w")
+        name_var = tk.StringVar(dialog, value=name or "")
+        ttk.Entry(frame, textvariable=name_var).pack(fill="x", pady=(3, 10))
+        source = tk.Text(frame, wrap="none", font=("Consolas", 10), height=14)
+        source.pack(fill="both", expand=True)
+        if name and name in self.settings["custom_snippets"]:
+            source.insert("1.0", self.settings["custom_snippets"][name])
+
+        def save():
+            snippet_name = name_var.get().strip()
+            snippet_source = source.get("1.0", "end-1c")
+            if not snippet_name or len(snippet_name) > 64 or not snippet_source:
+                messagebox.showerror(
+                    "Invalid Snippet",
+                    "Enter a name (up to 64 characters) and non-empty source.",
+                    parent=dialog,
+                )
+                return
+            previous_settings = self.settings
+            updated_settings = deepcopy(self.settings)
+            if name and name != snippet_name:
+                updated_settings["custom_snippets"].pop(name, None)
+            updated_settings["custom_snippets"][snippet_name] = snippet_source
+            self.settings = updated_settings
+            if not self._save_preferences():
+                self.settings = previous_settings
+                return
+            if refresh:
+                refresh()
+            dialog.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="Cancel", command=dialog.destroy).pack(side="right")
+        ttk.Button(actions, text="Save", command=save, style="Accent.TButton").pack(
+            side="right", padx=(0, 6)
+        )
+
+    def _shortcut_action(self, action):
+        action()
+        return "break"
+
+    def _confirm_save_changes(self):
+        for document in self.documents.values():
+            if not document["dirty"]:
+                continue
+            name = document["path"].name if document["path"] else document["title"]
+            answer = messagebox.askyesnocancel(
+                "Unsaved Changes",
+                f"Save changes to {name}?",
+                parent=self.root,
+            )
+            if answer is None:
+                return False
+            if answer and not self._save_document(document):
+                return False
+        return True
+
+    def restart_studio(self):
+        if not messagebox.askyesno(
+            "Restart Studio",
+            "Restart NetraLang Studio now? Save unsaved files when prompted.",
+            parent=self.root,
+        ):
+            return
+        if not self._confirm_save_changes():
+            return
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "src.gui"],
+                cwd=str(Path(__file__).resolve().parents[1]),
+            )
+        except OSError as exc:
+            messagebox.showerror("Restart Studio", str(exc), parent=self.root)
+            return
+        self._shutdown_and_destroy()
 
     def undo(self):
         self._edit_action("edit_undo")
@@ -1389,26 +2226,19 @@ class NetraLangStudio:
             self.preview_toggle_button.configure(text="Show Preview")
             self.status.set("Preview tab hidden")
 
-    def close(self):
-        for document in self.documents.values():
-            if not document["dirty"]:
-                continue
-            name = document["path"].name if document["path"] else document["title"]
-            answer = messagebox.askyesnocancel(
-                "Unsaved Changes",
-                f"Save changes to {name}?",
-                parent=self.root,
-            )
-            if answer is None:
-                return
-            if answer and not self._save_document(document):
-                return
+    def _shutdown_and_destroy(self):
+        self.closing = True
         if self.active_server:
             server = self.active_server
             server.shutdown()
             server.server_close()
             self.active_server = None
         self.root.destroy()
+
+    def close(self):
+        if not self._confirm_save_changes():
+            return
+        self._shutdown_and_destroy()
 
 
 def main():

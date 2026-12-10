@@ -192,6 +192,17 @@ def test_gui_runner_displays_print_or_expression_result_once():
     assert run_source("6 * 7;") == "42\n"
 
 
+def test_gui_app_icon_path_supports_source_and_bundled_app(tmp_path, monkeypatch):
+    import src.gui
+
+    icon = src.gui.app_icon_path()
+    assert icon.name == "netraforge.ico"
+    assert icon.is_file()
+
+    monkeypatch.setattr(src.gui.sys, "_MEIPASS", tmp_path, raising=False)
+    assert src.gui.app_icon_path() == tmp_path / "assets" / "netraforge.ico"
+
+
 def test_gui_formatter_indents_blocks_without_counting_braces_in_strings():
     from src.gui import format_source
 

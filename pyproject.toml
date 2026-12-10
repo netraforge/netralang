@@ -9,6 +9,9 @@ requires-python = ">=3.10"
 netra = "src.main:main"
 netraforge = "src.gui:main"
 
+[project.optional-dependencies]
+build = ["pyinstaller>=6.22,<7"]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

@@ -22,6 +22,32 @@ netra --help
 For local development, install the project in editable mode with
 `python -m pip install -e .`.
 
+### Build and install the Windows desktop app
+
+On a Windows build machine with Python installed, build the standalone studio
+application (the installed app itself does not need Python):
+
+```powershell
+python -m pip install -e ".[build]"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1
+```
+
+This creates `dist\windows\NetraForge.exe`. To install it for the current
+Windows user and create a Start Menu shortcut plus a desktop shortcut, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\install.ps1
+```
+
+The installer copies the app to `%LOCALAPPDATA%\Programs\NetraForge`, so it
+does not require administrator access. The desktop shortcut is optional:
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\install.ps1 -NoDesktopShortcut`.
+Uninstall with
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\install.ps1 -Uninstall`.
+
+The bundled icon is used by the app window and shortcuts. Windows builds must
+be produced on Windows; PyInstaller does not cross-compile executables.
+
 ```text
 let greeting = "Hello, world!";
 print(greeting);
@@ -84,9 +110,19 @@ of the language through generated C and GCC. Launch the same desktop studio
 through `python -m src.ide.studio`. Extension manifests are discovered by
 `src.ide.plugin_manager`; extension code is not executed automatically.
 Studio preferences are available from the bottom of the Explorer sidebar and
-persist in `~/.netralang_studio.json`. They include the theme, language, editor
-font size, indentation width, line wrapping, save-before-run, and status-bar
-visibility.
+persist in `~/.netralang_studio.json`. They include layout density, editor
+preferences, named profiles, custom code snippets, a keyboard-shortcut guide,
+and an extension manifest browser. Restart Studio from Settings to relaunch
+the current workspace after updates.
+
+Settings sync is opt-in. To use it, register a GitHub OAuth App with device
+flow enabled, enter its public client ID in Studio Settings, enable Gist sync,
+and choose **Sync Now**. Studio requests the `gist` permission and creates a
+private Gist. Settings and snippets are compared by modification time; a new
+device downloads an existing profile, otherwise the newer preferences are
+used. The OAuth access token remains in memory for the current Studio session
+and must be authorized again after restarting. Source documents and workspace
+contents are not synced.
 
 ## Performance and implementation status
 
