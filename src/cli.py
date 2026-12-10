@@ -1,4 +1,5 @@
 from src.interpreter import interpret
+from src.errors import format_diagnostic
 
 
 def run_code(source: str, keywords=None):
@@ -20,7 +21,7 @@ def repl(keywords=None):
             if result is not None:
                 print(result)
         except Exception as exc:
-            print(f"Error: {exc}")
+            print(f"Error: {format_diagnostic(exc)}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 param(
-    [string]$SourceExe = (Join-Path $PSScriptRoot "..\..\dist\windows\NetraForge.exe"),
+    [string]$SourceExe = (Join-Path $PSScriptRoot "..\..\dist\windows-language-lens\NetraForge.exe"),
     [switch]$Uninstall,
     [switch]$NoDesktopShortcut
 )
@@ -8,7 +8,6 @@ $ErrorActionPreference = "Stop"
 $installDirectory = Join-Path $env:LOCALAPPDATA "Programs\NetraForge"
 $startMenuDirectory = Join-Path ([Environment]::GetFolderPath("Programs")) "NetraForge"
 $desktopDirectory = [Environment]::GetFolderPath("Desktop")
-$appExecutable = Join-Path $installDirectory "NetraForge.exe"
 $startMenuShortcut = Join-Path $startMenuDirectory "NetraForge.lnk"
 $desktopShortcut = Join-Path $desktopDirectory "NetraForge.lnk"
 
@@ -33,8 +32,17 @@ if ([IO.Path]::GetExtension($sourcePath) -ne ".exe") {
     throw "The app source must be a Windows .exe file: $sourcePath"
 }
 
+$hash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$appExecutable = Join-Path $installDirectory "NetraForge-$($hash.Substring(0, 12)).exe"
 New-Item -ItemType Directory -Force -Path $installDirectory, $startMenuDirectory | Out-Null
-Copy-Item -LiteralPath $sourcePath -Destination $appExecutable -Force
+if (Test-Path -LiteralPath $appExecutable) {
+    $existingHash = (Get-FileHash -LiteralPath $appExecutable -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($existingHash -ne $hash) {
+        throw "The versioned install path contains an unexpected executable: $appExecutable"
+    }
+} else {
+    Copy-Item -LiteralPath $sourcePath -Destination $appExecutable
+}
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($startMenuShortcut)

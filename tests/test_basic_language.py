@@ -56,6 +56,96 @@ def test_translated_keywords_and_unicode_identifiers(capsys):
     assert capsys.readouterr().out == "42\n"
 
 
+def test_keyword_translation_preserves_names_and_strings_and_runs_in_target_profile(capsys):
+    from src.language_config import get_keyword_profile
+    from src.lexer import translate_keywords
+
+    source = 'let letter = "let print true";\nprint(letter);'
+    translated = translate_keywords(
+        source,
+        source_keywords=get_keyword_profile("en"),
+        target_keywords=get_keyword_profile("rw"),
+    )
+
+    assert translated == 'kora letter = "let print true";\nerekana(letter);'
+    assert interpret(translated, keywords=get_keyword_profile("rw")) == "let print true"
+    assert capsys.readouterr().out == "let print true\n"
+
+
+def test_keyword_translation_rejects_identifiers_that_become_keywords():
+    import pytest
+
+    from src.language_config import get_keyword_profile
+    from src.lexer import translate_keywords
+
+    with pytest.raises(ValueError, match="identifier 'niba'.*keyword"):
+        translate_keywords(
+            "let niba = 2;",
+            source_keywords=get_keyword_profile("en"),
+            target_keywords=get_keyword_profile("rw"),
+        )
+
+
+def test_keyword_translation_rejects_invalid_source_without_modifying_it():
+    import pytest
+
+    from src.language_config import get_keyword_profile
+    from src.lexer import translate_keywords
+
+    with pytest.raises(ValueError, match="Unexpected character"):
+        translate_keywords(
+            "let value = @;",
+            source_keywords=get_keyword_profile("en"),
+            target_keywords=get_keyword_profile("rw"),
+        )
+
+
+def test_lexer_reports_one_based_line_and_column_for_invalid_character():
+    import pytest
+
+    from src.errors import SourceLocationError, format_diagnostic
+    from src.lexer import tokenize
+
+    with pytest.raises(SourceLocationError) as error:
+        tokenize("let value = 1;\n  @")
+
+    assert (error.value.line, error.value.column) == (2, 3)
+    assert "line 2, column 3" in format_diagnostic(error.value)
+
+
+def test_parser_reports_location_of_unexpected_token():
+    import pytest
+
+    from src.interpreter import interpret
+
+    with pytest.raises(ValueError, match="Unexpected token") as error:
+        interpret("let x = 1;\nlet y = ;")
+
+    assert (error.value.line, error.value.column) == (2, 9)
+
+
+def test_runtime_error_reports_identifier_location():
+    import pytest
+
+    from src.interpreter import interpret
+
+    with pytest.raises(NameError, match="Undefined variable: missing") as error:
+        interpret("let x = 1;\nprint(missing);")
+
+    assert (error.value.line, error.value.column) == (2, 7)
+
+
+def test_return_outside_function_reports_keyword_location():
+    import pytest
+
+    from src.interpreter import interpret
+
+    with pytest.raises(SyntaxError, match="return outside a function") as error:
+        interpret("let x = 1;\nreturn 2;")
+
+    assert (error.value.line, error.value.column) == (2, 1)
+
+
 def test_unicode_identifiers_normalize_to_nfc():
     assert interpret("let cafe\u0301 = 7; café;") == 7
 

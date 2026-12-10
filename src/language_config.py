@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+from src.errors import format_diagnostic
+
 SUPPORTED_LANGUAGE_CODES = ["en", "rw", "fr"]
 
 LANGUAGE_PROFILES = {
@@ -44,7 +46,7 @@ def get_keyword_profile(language_code):
 
 
 def localize_error(exc, language="en"):
-    message = str(exc)
+    message = format_diagnostic(exc)
     if language == "rw":
         return f"Ikosa: {message}"
     if language == "fr":

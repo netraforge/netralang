@@ -2,6 +2,8 @@ import re
 import unicodedata
 from collections.abc import Mapping
 
+from src.errors import SourceLocationError
+
 TOKEN_SPEC = [
     ("WHITESPACE", r"\s+"),
     ("NUMBER", r"\d+"),
@@ -46,46 +48,87 @@ def _keyword_aliases(keywords):
     return aliases
 
 
-def tokenize(source: str, keywords=None):
+def _advance_location(text, line, column):
+    for character in text:
+        if character == "\n":
+            line += 1
+            column = 1
+        else:
+            column += 1
+    return line, column
+
+
+def _tokenize(source: str, keywords=None, include_locations=False):
     if not isinstance(source, str):
         raise TypeError("source must be a string")
 
     aliases = _keyword_aliases(keywords)
     tokens = []
     pos = 0
+    line = 1
+    column = 1
+
+    def append_token(kind, value, token_line, token_column):
+        if include_locations:
+            tokens.append((kind, value, token_line, token_column))
+        else:
+            tokens.append((kind, value))
+
     while pos < len(source):
+        token_line = line
+        token_column = column
         if _identifier_start(source[pos]):
             end = pos + 1
             while end < len(source) and _identifier_continue(source[end]):
                 end += 1
+            original = source[pos:end]
             value = unicodedata.normalize("NFC", source[pos:end])
             canonical = aliases.get(value)
             if canonical == "print":
-                tokens.append(("IDENT", canonical))
+                append_token("IDENT", canonical, token_line, token_column)
             elif canonical is not None:
-                tokens.append(("KEYWORD", canonical))
+                append_token("KEYWORD", canonical, token_line, token_column)
             else:
-                tokens.append(("IDENT", value))
+                append_token("IDENT", value, token_line, token_column)
+            line, column = _advance_location(original, line, column)
             pos = end
             continue
 
         match = TOKEN_RE.match(source, pos)
         if not match:
-            raise ValueError(f"Unable to tokenize at position {pos}")
+            raise SourceLocationError(
+                f"Unable to tokenize at position {pos}",
+                token_line,
+                token_column,
+            )
 
         kind = match.lastgroup
         value = match.group(kind)
         pos = match.end()
 
         if kind == "WHITESPACE":
+            line, column = _advance_location(value, line, column)
             continue
         if kind == "UNKNOWN":
-            raise ValueError(f"Unexpected character: {value}")
+            raise SourceLocationError(
+                f"Unexpected character: {value}",
+                token_line,
+                token_column,
+            )
 
-        tokens.append((kind, value))
+        append_token(kind, value, token_line, token_column)
+        line, column = _advance_location(value, line, column)
 
-    tokens.append(("EOF", ""))
+    append_token("EOF", "", line, column)
     return tokens
+
+
+def tokenize(source: str, keywords=None):
+    return _tokenize(source, keywords=keywords)
+
+
+def tokenize_with_locations(source: str, keywords=None):
+    return _tokenize(source, keywords=keywords, include_locations=True)
 
 
 def translate_keywords(source: str, source_keywords=None, target_keywords=None):

@@ -14,6 +14,7 @@ from src.ast import (
     ReturnStatement,
     StringLiteral,
 )
+from src.errors import SourceLocationError
 
 
 class Environment:
@@ -38,8 +39,9 @@ class Environment:
 
 
 class ReturnValue:
-    def __init__(self, value):
+    def __init__(self, value, source_node=None):
         self.value = value
+        self.source_node = source_node
 
 
 class NetraFunction:
@@ -65,6 +67,16 @@ class NetraFunction:
 
 class Evaluator:
     def evaluate(self, node, env):
+        try:
+            return self._evaluate(node, env)
+        except (NameError, TypeError, ValueError, ZeroDivisionError) as exc:
+            if not hasattr(exc, "line") and hasattr(node, "line"):
+                exc.line = node.line
+                exc.column = node.column
+                exc.end_column = node.column + 1
+            raise
+
+    def _evaluate(self, node, env):
         if isinstance(node, Program):
             result = None
             for statement in node.statements:
@@ -82,7 +94,7 @@ class Evaluator:
             return value
 
         if isinstance(node, ReturnStatement):
-            return ReturnValue(self.evaluate(node.value, env))
+            return ReturnValue(self.evaluate(node.value, env), node)
 
         if isinstance(node, IntegerLiteral):
             return node.value
@@ -168,14 +180,19 @@ def evaluate_block(block, env):
 
 
 def interpret(source, keywords=None):
-    from src.lexer import tokenize
+    from src.lexer import tokenize_with_locations
     from src.parser import Parser
 
-    tokens = tokenize(source, keywords=keywords)
+    tokens = tokenize_with_locations(source, keywords=keywords)
     parser = Parser(tokens)
     program = parser.parse_program()
     env = Environment()
     result = Evaluator().evaluate(program, env)
     if isinstance(result, ReturnValue):
-        raise SyntaxError("return outside a function")
+        error = SyntaxError("return outside a function")
+        if result.source_node is not None and hasattr(result.source_node, "line"):
+            error.line = result.source_node.line
+            error.column = result.source_node.column
+            error.end_column = error.column + 1
+        raise error
     return result

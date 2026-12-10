@@ -46,3 +46,4 @@ if x < y {
 - variable names are resolved in the current lexical environment
 - comparison operators are `<`, `>`, `<=`, `>=`, `==`, and `!=`
 - strings use double quotes and JSON-style escape sequences
+- lexer, parser, and runtime diagnostics report one-based source line and column

@@ -12,6 +12,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
+from src.errors import SourceLocationError, format_diagnostic
 from src.interpreter import interpret
 from src.ide.gist_sync import (
     GitHubSyncError,
@@ -33,7 +34,8 @@ from src.ide.settings import (
     save_settings,
 )
 from src.language_config import SUPPORTED_LANGUAGE_CODES, get_keyword_profile
-from src.lexer import translate_keywords
+from src.lexer import tokenize_with_locations, translate_keywords
+from src.parser import Parser
 
 DEFAULT_SOURCE = (
     "fn add(a, b) {\n"
@@ -48,6 +50,27 @@ DEFAULT_SNIPPETS = {
     "Let binding": "let value = 0;\n",
     "Print": 'print("Hello, NetraLang!");\n',
 }
+
+
+def filter_snippets(snippets, custom_names, query="", category="All"):
+    normalized_query = query.casefold().strip()
+    return sorted(
+        (
+            name
+            for name, source in snippets.items()
+            if (
+                category == "All"
+                or (name in custom_names) == (category == "Custom")
+            )
+            and (
+                not normalized_query
+                or normalized_query in name.casefold()
+                or normalized_query in source.casefold()
+            )
+        ),
+        key=str.casefold,
+    )
+
 
 THEMES = {
     "Netra Night (Default)": {
@@ -329,6 +352,9 @@ class NetraLangStudio:
         self.root.bind("<F5>", self._run_shortcut)
         self.root.bind("<Control-comma>", lambda _event: self.show_settings())
         self.root.bind("<Control-space>", lambda _event: self.show_snippets())
+        self.root.bind("<Control-plus>", lambda _event: self.zoom_editor(1))
+        self.root.bind("<Control-equal>", lambda _event: self.zoom_editor(1))
+        self.root.bind("<Control-minus>", lambda _event: self.zoom_editor(-1))
 
         self.new_file(content=DEFAULT_SOURCE)
         self.set_workspace(self.workspace)
@@ -383,6 +409,9 @@ class NetraLangStudio:
                     ("Toggle Preview", self.toggle_preview),
                     ("Dashboard", self.show_dashboard),
                     ("Extensions...", self.show_extensions),
+                    None,
+                    ("Zoom In", lambda: self.zoom_editor(1)),
+                    ("Zoom Out", lambda: self.zoom_editor(-1)),
                 ],
             ),
             (
@@ -488,6 +517,18 @@ class NetraLangStudio:
         self.status_bar = ttk.Frame(self.root, padding=(8, 4))
         self.status_bar.pack(fill="x")
         ttk.Label(self.status_bar, textvariable=self.status).pack(side="left")
+        self.diagnostic_status = tk.StringVar(self.root, value="")
+        ttk.Label(
+            self.status_bar,
+            textvariable=self.diagnostic_status,
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(12, 0))
+        self.cursor_position = tk.StringVar(self.root, value="Ln 1, Col 1")
+        ttk.Label(
+            self.status_bar,
+            textvariable=self.cursor_position,
+            style="Muted.TLabel",
+        ).pack(side="right", padx=(10, 0))
         ttk.Label(
             self.status_bar,
             text="NetraLang v0.1.0",
@@ -546,13 +587,18 @@ class NetraLangStudio:
             if label == "Hide Preview":
                 self.preview_toggle_button = button
 
-        ttk.Combobox(
+        self.source_mode_picker = ttk.Combobox(
             action_bar,
             textvariable=self.source_mode,
             values=("Use profile", "English keywords"),
             state="readonly",
             width=17,
-        ).pack(side="left", padx=(4, 8))
+        )
+        self.source_mode_picker.pack(side="left", padx=(4, 8))
+        self.source_mode_picker.bind(
+            "<<ComboboxSelected>>",
+            self._source_mode_changed,
+        )
 
         self.editor_tabs = ttk.Notebook(center)
         self.editor_tabs.pack(fill="both", expand=True, padx=4, pady=(0, 5))
@@ -601,7 +647,14 @@ class NetraLangStudio:
     def _add_document(self, title, content="", path=None):
         page = ttk.Frame(self.editor_tabs)
         page.rowconfigure(0, weight=1)
-        page.columnconfigure(0, weight=1)
+        page.columnconfigure(1, weight=1)
+        line_numbers = tk.Canvas(
+            page,
+            width=52,
+            background=self.colors["editor"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
         editor = tk.Text(
             page,
             undo=True,
@@ -614,16 +667,25 @@ class NetraLangStudio:
         editor.configure(tabs=(self.settings["tab_width"] * self.settings["editor_font_size"],))
         vertical = ttk.Scrollbar(page, orient="vertical", command=editor.yview)
         horizontal = ttk.Scrollbar(page, orient="horizontal", command=editor.xview)
-        editor.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        editor.grid(row=0, column=0, sticky="nsew")
-        vertical.grid(row=0, column=1, sticky="ns")
-        horizontal.grid(row=1, column=0, sticky="ew")
+        editor.tag_configure("source_error", foreground="#ff637d", underline=True)
+
+        def editor_scrolled(first, last):
+            vertical.set(first, last)
+            self._draw_line_numbers(editor, line_numbers)
+
+        editor.configure(yscrollcommand=editor_scrolled, xscrollcommand=horizontal.set)
+        line_numbers.grid(row=0, column=0, sticky="ns")
+        editor.grid(row=0, column=1, sticky="nsew")
+        vertical.grid(row=0, column=2, sticky="ns")
+        horizontal.grid(row=1, column=1, sticky="ew")
         document = {
             "page": page,
             "editor": editor,
+            "line_numbers": line_numbers,
             "path": Path(path) if path else None,
             "dirty": False,
             "title": title,
+            "diagnostic_after": None,
         }
         self.documents[str(page)] = document
         editor.insert("1.0", content)
@@ -632,12 +694,104 @@ class NetraLangStudio:
             "<<Modified>>",
             lambda _event, current=document: self._document_modified(current),
         )
+        editor.bind("<KeyRelease>", self._update_cursor_status, add="+")
+        editor.bind("<ButtonRelease-1>", self._update_cursor_status, add="+")
+        editor.bind("<FocusIn>", self._update_cursor_status, add="+")
+        editor.bind(
+            "<Configure>",
+            lambda _event, current=editor, gutter=line_numbers: self._draw_line_numbers(
+                current,
+                gutter,
+            ),
+            add="+",
+        )
         editor.bind("<Tab>", self._insert_indent)
         editor.bind("<Shift-Tab>", lambda _event: self._outdent_current_line())
+        self._draw_line_numbers(editor, line_numbers)
+        self._schedule_document_validation(document)
         self.editor_tabs.add(page, text=title)
         self.editor_tabs.select(page)
         editor.focus_set()
         return document
+
+    def _draw_line_numbers(self, editor, gutter):
+        gutter.delete("line_number")
+        height = editor.winfo_height()
+        if height <= 1:
+            return
+        try:
+            top_index = editor.index("@0,0")
+            first_line = int(top_index.split(".")[0])
+            last_line = int(editor.index(f"@0,{height - 1}").split(".")[0])
+        except tk.TclError:
+            return
+        for line in range(first_line, last_line + 1):
+            line_info = (
+                editor.dlineinfo(top_index)
+                if line == first_line
+                else editor.dlineinfo(f"{line}.0")
+            )
+            if line_info is None:
+                continue
+            _, y, _, line_height, _ = line_info
+            if y + line_height < 0 or y > height:
+                continue
+            gutter.create_text(
+                45,
+                y + line_height / 2,
+                text=str(line),
+                anchor="e",
+                fill=self.colors["muted"],
+                font=("Consolas", self.settings["editor_font_size"]),
+                tags="line_number",
+            )
+
+    def _schedule_document_validation(self, document):
+        pending = document["diagnostic_after"]
+        if pending is not None:
+            self.root.after_cancel(pending)
+        document["diagnostic_after"] = self.root.after(
+            350,
+            lambda current=document: self._validate_document(current),
+        )
+
+    def _validate_document(self, document):
+        document["diagnostic_after"] = None
+        source = document["editor"].get("1.0", "end-1c")
+        try:
+            tokens = tokenize_with_locations(
+                source,
+                keywords=get_keyword_profile(self._selected_language()),
+            )
+            Parser(tokens).parse_program()
+        except SourceLocationError as exc:
+            self._show_source_error(document, exc)
+            self.diagnostic_status.set(
+                f"Syntax error: Ln {exc.line}, Col {exc.column}"
+            )
+            return
+
+        self._clear_source_error(document)
+        if self._current_document() is document:
+            self.diagnostic_status.set("No syntax errors")
+
+    def _show_source_error(self, document, error, focus=False):
+        line = getattr(error, "line", None)
+        column = getattr(error, "column", None)
+        if line is None or column is None:
+            return
+        editor = document["editor"]
+        editor.tag_remove("source_error", "1.0", "end")
+        start = f"{line}.{max(0, column - 1)}"
+        end = f"{line}.{max(1, getattr(error, 'end_column', column + 1) - 1)}"
+        editor.tag_add("source_error", start, end)
+        if focus:
+            editor.see(start)
+            editor.mark_set("insert", start)
+            editor.focus_set()
+
+    def _clear_source_error(self, document):
+        document["editor"].tag_remove("source_error", "1.0", "end")
 
     def new_file(self, content=""):
         number = 1
@@ -655,6 +809,8 @@ class NetraLangStudio:
             document["dirty"] = True
             editor.edit_modified(False)
             self._update_document_label(document)
+            self._draw_line_numbers(editor, document["line_numbers"])
+            self._schedule_document_validation(document)
 
     def _update_document_label(self, document):
         name = document["path"].name if document["path"] else document["title"]
@@ -670,6 +826,28 @@ class NetraLangStudio:
         if document:
             name = document["path"].name if document["path"] else document["title"]
             self.status.set(f"Editing {name}")
+            self._update_cursor_status()
+
+    def _update_cursor_status(self, _event=None):
+        document = self._current_document()
+        if document:
+            line, column = document["editor"].index("insert").split(".")
+            self.cursor_position.set(f"Ln {line}, Col {int(column) + 1}")
+
+    def _source_mode_changed(self, _event=None):
+        document = self._current_document()
+        if document is not None:
+            self._schedule_document_validation(document)
+
+    def zoom_editor(self, amount):
+        font_size = self.settings["editor_font_size"]
+        updated_size = max(8, min(32, font_size + amount))
+        if updated_size != font_size:
+            updated = deepcopy(self.settings)
+            updated["editor_font_size"] = updated_size
+            if self.apply_settings(updated):
+                self.status.set(f"Editor zoom: {updated_size} pt")
+        return "break"
 
     def open_file(self, path=None):
         if path is None:
@@ -933,13 +1111,20 @@ class NetraLangStudio:
                 self._selected_language(),
             )
         except (ValueError, SyntaxError, NameError, TypeError, ZeroDivisionError) as exc:
-            result = f"Error: {exc}\n"
+            result = f"Error: {format_diagnostic(exc)}\n"
+            self._show_source_error(document, exc, focus=True)
+            line = getattr(exc, "line", None)
+            column = getattr(exc, "column", None)
+            if line is not None and column is not None:
+                self.diagnostic_status.set(f"Error: Ln {line}, Col {column}")
             self._set_output("Output", result)
             self._set_output("Preview", result)
-            self._append_terminal(f"Run failed: {exc}")
+            self._append_terminal(f"Run failed: {format_diagnostic(exc)}")
             self.status.set("Run failed")
             return result, False
 
+        self._clear_source_error(document)
+        self.diagnostic_status.set("No syntax errors")
         self._set_output("Output", result)
         self._set_output("Preview", result)
         self._append_terminal("Execution finished.")
@@ -1396,6 +1581,8 @@ class NetraLangStudio:
                 wrap="word" if updated["word_wrap"] else "none",
                 tabs=(updated["tab_width"] * updated["editor_font_size"],),
             )
+            self._draw_line_numbers(editor, document["line_numbers"])
+            self._schedule_document_validation(document)
         if updated["show_status_bar"]:
             if not self.status_bar.winfo_manager():
                 self.status_bar.pack(fill="x")
@@ -1436,6 +1623,9 @@ class NetraLangStudio:
     def _language_changed(self, _event=None):
         self.settings["language"] = self.language.get()
         self._save_preferences()
+        document = self._current_document()
+        if document is not None:
+            self._schedule_document_validation(document)
         self.status.set(f"Language: {self.language.get()}")
 
     def _insert_indent(self, _event=None):
@@ -1763,6 +1953,11 @@ class NetraLangStudio:
             )
         for document in self.documents.values():
             self._style_text(document["editor"])
+            document["line_numbers"].configure(background=colors["editor"])
+            self._draw_line_numbers(
+                document["editor"],
+                document["line_numbers"],
+            )
         if hasattr(self, "output_widgets"):
             for widget in self.output_widgets.values():
                 self._style_text(widget)
@@ -1830,12 +2025,13 @@ class NetraLangStudio:
             ("Run current source", "Ctrl+Enter or F5"),
             ("Open Settings", "Ctrl+,"),
             ("Insert a code snippet", "Ctrl+Space"),
+            ("Zoom editor in / out", "Ctrl++ / Ctrl+-"),
             ("Indent current line or selection", "Tab (insert spaces) / Selection > Indent"),
             ("Outdent current line or selection", "Shift+Tab / Selection > Outdent"),
         )
         dialog = tk.Toplevel(self.root)
         dialog.title("Keyboard Shortcuts")
-        dialog.geometry("520x390")
+        dialog.geometry("520x420")
         dialog.transient(self.root)
         frame = ttk.Frame(dialog, padding=16)
         frame.pack(fill="both", expand=True)
@@ -1934,59 +2130,199 @@ class NetraLangStudio:
             return
 
         dialog = tk.Toplevel(self.root)
-        dialog.title("Code Snippets")
-        dialog.geometry("690x480")
+        dialog.title("Snippet Studio")
+        dialog.geometry("860x570")
+        dialog.minsize(720, 470)
         dialog.transient(self.root)
         frame = ttk.Frame(dialog, padding=14)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Code Snippets", style="Brand.TLabel").pack(
-            anchor="w", pady=(0, 8)
+        ttk.Label(frame, text="Snippet Studio", style="Brand.TLabel").pack(
+            anchor="w"
         )
+        ttk.Label(
+            frame,
+            text="Find a starting point, preview it, then insert at your cursor.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(2, 10))
+
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(fill="x", pady=(0, 8))
+        search = tk.StringVar(dialog)
+        search_entry = ttk.Entry(toolbar, textvariable=search)
+        search_entry.pack(side="left", fill="x", expand=True)
+        ttk.Label(toolbar, text="Show").pack(side="left", padx=(10, 5))
+        category = tk.StringVar(dialog, value="All")
+        category_picker = ttk.Combobox(
+            toolbar,
+            textvariable=category,
+            values=("All", "Built-in", "Custom"),
+            state="readonly",
+            width=11,
+        )
+        category_picker.pack(side="left")
+
         split = ttk.Panedwindow(frame, orient="horizontal")
         split.pack(fill="both", expand=True)
         list_frame = ttk.Frame(split)
         preview_frame = ttk.Frame(split)
-        split.add(list_frame, weight=1)
-        split.add(preview_frame, weight=2)
-        table = ttk.Treeview(list_frame, columns=("type",), show="tree headings")
-        table.heading("#0", text="Name")
+        split.add(list_frame, weight=2)
+        split.add(preview_frame, weight=3)
+        table = ttk.Treeview(
+            list_frame,
+            columns=("type",),
+            show="tree headings",
+            selectmode="browse",
+        )
+        table.heading("#0", text="Snippet")
         table.heading("type", text="Type")
-        table.column("#0", width=145, anchor="w")
-        table.column("type", width=80, anchor="w")
+        table.column("#0", width=175, anchor="w")
+        table.column("type", width=90, anchor="center")
         table.pack(fill="both", expand=True)
-        preview = tk.Text(preview_frame, wrap="none", font=("Consolas", 10), height=12)
-        preview.pack(fill="both", expand=True)
+        result_count = tk.StringVar(dialog)
+        ttk.Label(
+            list_frame,
+            textvariable=result_count,
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(5, 0))
+
+        preview_title = tk.StringVar(dialog, value="Choose a snippet")
+        preview_details = tk.StringVar(dialog, value="The preview will appear here.")
+        ttk.Label(
+            preview_frame,
+            textvariable=preview_title,
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(0, 3))
+        ttk.Label(
+            preview_frame,
+            textvariable=preview_details,
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 7))
+        preview_box = ttk.Frame(preview_frame)
+        preview_box.pack(fill="both", expand=True)
+        preview = tk.Text(
+            preview_box,
+            wrap="none",
+            font=("Consolas", 10),
+            height=12,
+            padx=10,
+            pady=8,
+            state="disabled",
+        )
+        preview_scroll = ttk.Scrollbar(
+            preview_box,
+            orient="vertical",
+            command=preview.yview,
+        )
+        preview_scroll_horizontal = ttk.Scrollbar(
+            preview_box,
+            orient="horizontal",
+            command=preview.xview,
+        )
+        preview.configure(
+            yscrollcommand=preview_scroll.set,
+            xscrollcommand=preview_scroll_horizontal.set,
+        )
+        preview_box.rowconfigure(0, weight=1)
+        preview_box.columnconfigure(0, weight=1)
+        preview.grid(row=0, column=0, sticky="nsew")
+        preview_scroll.grid(row=0, column=1, sticky="ns")
+        preview_scroll_horizontal.grid(row=1, column=0, sticky="ew")
+        self._style_text(preview)
 
         def catalog():
             return {**DEFAULT_SNIPPETS, **self.settings["custom_snippets"]}
 
-        def refresh():
-            existing = table.get_children()
-            if existing:
-                table.delete(*existing)
-            for name in sorted(catalog(), key=str.casefold):
-                source_type = "Custom" if name in self.settings["custom_snippets"] else "Built-in"
-                table.insert("", "end", iid=name, text=name, values=(source_type,))
-            preview.configure(state="normal")
-            preview.delete("1.0", "end")
-            preview.configure(state="disabled")
+        def update_actions(_event=None):
+            selection = table.selection()
+            has_selection = bool(selection)
+            is_custom = (
+                has_selection
+                and selection[0] in self.settings["custom_snippets"]
+            )
+            insert_button.configure(
+                state="normal" if has_selection else "disabled"
+            )
+            edit_button.configure(state="normal" if is_custom else "disabled")
+            delete_button.configure(state="normal" if is_custom else "disabled")
 
         def show_selected(_event=None):
             selection = table.selection()
             if not selection:
                 return
+            name = selection[0]
+            source = catalog()[name]
+            source_type = (
+                "Custom" if name in self.settings["custom_snippets"] else "Built-in"
+            )
             preview.configure(state="normal")
             preview.delete("1.0", "end")
-            preview.insert("1.0", catalog()[selection[0]])
+            preview.insert("1.0", source)
             preview.configure(state="disabled")
+            preview_title.set(name)
+            line_count = len(source.splitlines()) or 1
+            preview_details.set(
+                f"{source_type}  ·  {line_count} lines  ·  {len(source)} characters"
+            )
+            update_actions()
+
+        def refresh():
+            previous = table.selection()
+            selected_before = previous[0] if previous else None
+            existing = table.get_children()
+            if existing:
+                table.delete(*existing)
+            visible_names = filter_snippets(
+                catalog(),
+                self.settings["custom_snippets"],
+                search.get(),
+                category.get(),
+            )
+            for name in visible_names:
+                source_type = (
+                    "Custom"
+                    if name in self.settings["custom_snippets"]
+                    else "Built-in"
+                )
+                table.insert("", "end", iid=name, text=name, values=(source_type,))
+            result_count.set(
+                f"{len(visible_names)} snippet"
+                f"{'' if len(visible_names) == 1 else 's'}"
+            )
+            selected = (
+                selected_before
+                if selected_before in visible_names
+                else (visible_names[0] if visible_names else None)
+            )
+            if selected:
+                table.selection_set(selected)
+                table.focus(selected)
+                table.see(selected)
+                show_selected()
+            else:
+                preview_title.set("No matching snippets")
+                preview_details.set("Try another search or choose a different filter.")
+                preview.configure(state="normal")
+                preview.delete("1.0", "end")
+                preview.configure(state="disabled")
+            update_actions()
 
         def insert_selected():
             selection = table.selection()
             document = self._current_document()
             if not selection or document is None:
                 return
-            document["editor"].insert("insert", catalog()[selection[0]])
-            document["editor"].focus_set()
+            editor = document["editor"]
+            try:
+                insertion_point = editor.index("sel.first")
+                editor.delete("sel.first", "sel.last")
+            except tk.TclError:
+                insertion_point = editor.index("insert")
+            source = catalog()[selection[0]]
+            editor.insert(insertion_point, source)
+            editor.mark_set("insert", f"{insertion_point}+{len(source)}c")
+            editor.see("insert")
+            editor.focus_set()
+            self._update_cursor_status()
             self.status.set(f"Inserted snippet: {selection[0]}")
             dialog.destroy()
 
@@ -2000,7 +2336,23 @@ class NetraLangStudio:
             refresh()
 
         table.bind("<<TreeviewSelect>>", show_selected)
-        refresh()
+        table.bind("<Return>", lambda _event: (insert_selected(), "break")[1])
+        table.bind("<Double-1>", lambda _event: (insert_selected(), "break")[1])
+        table.bind("<<TreeviewSelect>>", update_actions, add="+")
+        search_entry.bind("<KeyRelease>", lambda _event: refresh())
+        category_picker.bind("<<ComboboxSelected>>", lambda _event: refresh())
+
+        def focus_first_result(_event=None):
+            children = table.get_children()
+            if children:
+                table.selection_set(children[0])
+                table.focus(children[0])
+                table.focus_set()
+                show_selected()
+            return "break"
+
+        search_entry.bind("<Down>", focus_first_result)
+        search_entry.bind("<Return>", lambda _event: (insert_selected(), "break")[1])
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(
@@ -2008,7 +2360,7 @@ class NetraLangStudio:
             text="New Snippet...",
             command=lambda: self.edit_snippet(refresh=refresh),
         ).pack(side="left")
-        ttk.Button(
+        edit_button = ttk.Button(
             buttons,
             text="Edit Custom",
             command=lambda: self.edit_snippet(
@@ -2018,23 +2370,37 @@ class NetraLangStudio:
                 else None,
                 refresh=refresh,
             ),
-        ).pack(side="left", padx=5)
-        ttk.Button(
+            state="disabled",
+        )
+        edit_button.pack(side="left", padx=5)
+        delete_button = ttk.Button(
             buttons,
             text="Delete Custom",
             command=delete_selected,
-        ).pack(side="left", padx=5)
+            state="disabled",
+        )
+        delete_button.pack(side="left", padx=5)
         ttk.Button(
             buttons,
             text="Close",
             command=dialog.destroy,
         ).pack(side="right")
-        ttk.Button(
+        insert_button = ttk.Button(
             buttons,
             text="Insert",
             style="Accent.TButton",
             command=insert_selected,
-        ).pack(side="right", padx=5)
+            state="disabled",
+        )
+        insert_button.pack(side="right", padx=5)
+        ttk.Label(
+            frame,
+            text="Tip: Ctrl+Space opens this browser; select a snippet and press Enter to insert.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(8, 0))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        refresh()
+        search_entry.focus_set()
 
     def edit_snippet(self, name=None, refresh=None):
         dialog = tk.Toplevel(self.root)
@@ -2046,8 +2412,34 @@ class NetraLangStudio:
         ttk.Label(frame, text="Snippet name").pack(anchor="w")
         name_var = tk.StringVar(dialog, value=name or "")
         ttk.Entry(frame, textvariable=name_var).pack(fill="x", pady=(3, 10))
-        source = tk.Text(frame, wrap="none", font=("Consolas", 10), height=14)
-        source.pack(fill="both", expand=True)
+        source_frame = ttk.Frame(frame)
+        source_frame.pack(fill="both", expand=True)
+        source_frame.rowconfigure(0, weight=1)
+        source_frame.columnconfigure(0, weight=1)
+        source = tk.Text(
+            source_frame,
+            wrap="none",
+            font=("Consolas", 10),
+            height=14,
+        )
+        source.grid(row=0, column=0, sticky="nsew")
+        source_vertical = ttk.Scrollbar(
+            source_frame,
+            orient="vertical",
+            command=source.yview,
+        )
+        source_horizontal = ttk.Scrollbar(
+            source_frame,
+            orient="horizontal",
+            command=source.xview,
+        )
+        source.configure(
+            yscrollcommand=source_vertical.set,
+            xscrollcommand=source_horizontal.set,
+        )
+        source_vertical.grid(row=0, column=1, sticky="ns")
+        source_horizontal.grid(row=1, column=0, sticky="ew")
+        self._style_text(source)
         if name and name in self.settings["custom_snippets"]:
             source.insert("1.0", self.settings["custom_snippets"][name])
 
@@ -2228,6 +2620,10 @@ class NetraLangStudio:
 
     def _shutdown_and_destroy(self):
         self.closing = True
+        for document in self.documents.values():
+            if document["diagnostic_after"] is not None:
+                self.root.after_cancel(document["diagnostic_after"])
+                document["diagnostic_after"] = None
         if self.active_server:
             server = self.active_server
             server.shutdown()

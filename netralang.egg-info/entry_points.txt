@@ -1,3 +1,0 @@
-[console_scripts]
-netra = src.main:main
-netraforge = src.gui:main

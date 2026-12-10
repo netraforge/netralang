@@ -32,7 +32,7 @@ python -m pip install -e ".[build]"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1
 ```
 
-This creates `dist\windows\NetraForge.exe`. To install it for the current
+This creates `dist\windows-language-lens\NetraForge.exe`. To install it for the current
 Windows user and create a Start Menu shortcut plus a desktop shortcut, run:
 
 ```powershell
@@ -58,7 +58,21 @@ Run the REPL with `netra`, or execute a source file with
 work). Launch the desktop editor and runner with `netraforge` or
 `netra studio`. The studio
 includes file tabs and an explorer, save/format/run actions, selectable themes,
-and a local browser preview that can be stopped from the Terminal panel.
+line-number and live syntax diagnostics, and a local browser preview that can
+be stopped from the Terminal panel. Lexical, syntax, and runtime errors include
+one-based line and column coordinates; the editor highlights the source
+location.
+
+### Language Lens
+
+NetraForge Studio can translate a file's NetraLang keywords between English,
+Kinyarwanda, and French. Choose **Language → Language Lens...**, select the
+target profile, and the editor converts the keywords while leaving identifiers
+and quoted text intact. The selected profile is updated so the translated
+program is ready to run. If a variable name would become a reserved keyword in
+the target language, the translation is rejected rather than breaking the
+program. The editor marks translated text as unsaved; review and save it when
+ready.
 
 ### Installing project dependencies
 
@@ -111,8 +125,11 @@ through `python -m src.ide.studio`. Extension manifests are discovered by
 `src.ide.plugin_manager`; extension code is not executed automatically.
 Studio preferences are available from the bottom of the Explorer sidebar and
 persist in `~/.netralang_studio.json`. They include layout density, editor
-preferences, named profiles, custom code snippets, a keyboard-shortcut guide,
-and an extension manifest browser. Restart Studio from Settings to relaunch
+preferences, named profiles, searchable custom code snippets, a
+keyboard-shortcut guide, and an extension manifest browser. The Snippet Studio
+filters by name or source, previews line counts, and inserts at the cursor or
+replaces selected editor text. Zoom the editor with Ctrl++ / Ctrl+-; the status
+bar tracks the current line and column. Restart Studio from Settings to relaunch
 the current workspace after updates.
 
 Settings sync is opt-in. To use it, register a GitHub OAuth App with device
