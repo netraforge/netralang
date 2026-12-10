@@ -43,6 +43,17 @@ def test_missing_settings_use_defaults(tmp_path):
     assert load_settings(tmp_path / "missing.json") == DEFAULT_SETTINGS
 
 
+def test_older_settings_files_load_with_empty_recent_history(tmp_path):
+    path = tmp_path / "older-settings.json"
+    path.write_text(json.dumps({"workspace": str(tmp_path)}), encoding="utf-8")
+
+    settings = load_settings(path)
+
+    assert settings["recent_files"] == []
+    assert settings["recent_workspaces"] == []
+    assert settings["recent_urls"] == []
+
+
 def test_studio_exposes_a_theme_gallery():
     from src.gui import THEMES
 
@@ -82,3 +93,42 @@ def test_settings_sync_credentials_are_metadata_and_never_part_of_profiles(tmp_p
     assert saved["github_client_id"] == "public-client-id"
     assert saved["github_gist_id"] == "gist123"
     assert "github_client_id" not in saved["profiles"]["Default"]
+
+
+def test_recent_files_and_urls_are_local_settings_only(tmp_path):
+    from src.ide.gist_sync import make_settings_payload
+
+    settings = dict(DEFAULT_SETTINGS)
+    settings.update(
+        {
+            "recent_files": [str(tmp_path / "main.nt")],
+            "recent_workspaces": [str(tmp_path)],
+            "recent_urls": [
+                "https://example.com/login",
+                "file:///C:/Users/test/.netralang_studio/preview.html",
+            ],
+        }
+    )
+    path = tmp_path / "settings.json"
+
+    save_settings(settings, path)
+
+    saved = load_settings(path)
+    assert saved["recent_files"] == settings["recent_files"]
+    assert saved["recent_workspaces"] == settings["recent_workspaces"]
+    assert saved["recent_urls"] == settings["recent_urls"]
+    payload = make_settings_payload(saved)
+    assert "recent_files" not in payload
+    assert "recent_workspaces" not in payload
+    assert "recent_urls" not in payload
+
+
+def test_recent_urls_reject_unsafe_schemes_and_embedded_credentials(tmp_path):
+    settings = dict(DEFAULT_SETTINGS)
+    settings["recent_urls"] = ["javascript:alert(1)"]
+    with pytest.raises(ValueError, match="Recent URLs"):
+        save_settings(settings, tmp_path / "settings.json")
+
+    settings["recent_urls"] = ["https://user:password@example.com/"]
+    with pytest.raises(ValueError, match="no credentials"):
+        save_settings(settings, tmp_path / "settings.json")

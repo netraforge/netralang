@@ -2504,8 +2504,8 @@ class NetraLangStudio:
             return
         try:
             subprocess.Popen(
-                [sys.executable, "-m", "src.gui"],
-                cwd=str(Path(__file__).resolve().parents[1]),
+                _legacy_studio_command(),
+                cwd=str(self.workspace),
             )
         except OSError as exc:
             messagebox.showerror("Restart Studio", str(exc), parent=self.root)
@@ -2637,10 +2637,33 @@ class NetraLangStudio:
         self._shutdown_and_destroy()
 
 
-def main():
+def main_tk():
     root = tk.Tk()
     NetraLangStudio(root)
     root.mainloop()
+
+
+def _legacy_studio_command():
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--legacy"]
+    return [sys.executable, "-m", "src.gui", "--legacy"]
+
+
+def main():
+    if "--legacy" in sys.argv[1:]:
+        return main_tk()
+    try:
+        from src.ide.qt_studio import main as qt_main
+    except ModuleNotFoundError as exc:
+        if not (exc.name and exc.name.startswith("PySide6")):
+            raise
+        print(
+            "Qt WebEngine is not installed; launching legacy Tk Studio. "
+            'Install the "studio" extra to use the embedded browser.',
+            file=sys.stderr,
+        )
+        return main_tk()
+    return qt_main()
 
 
 if __name__ == "__main__":

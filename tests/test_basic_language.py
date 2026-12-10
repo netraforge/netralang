@@ -243,6 +243,16 @@ def test_cli_prints_builtin_output_only_once(tmp_path, capsys):
     assert capsys.readouterr().out == "hello\n"
 
 
+def test_cli_reports_source_line_and_column_on_runtime_error(tmp_path, capsys):
+    from src.main import main
+
+    source = tmp_path / "missing.nt"
+    source.write_text('let value = 1;\nprint(missing);', encoding="utf-8")
+
+    assert main([str(source)]) == 1
+    assert "line 2, column 7" in capsys.readouterr().err
+
+
 def test_cli_run_subcommand_runs_source_file(tmp_path, capsys):
     from src.main import main
 

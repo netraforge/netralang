@@ -24,7 +24,12 @@ foreach ($required in @($icon, $extensions, $gui)) {
 
 & $python -m PyInstaller --version
 if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller is missing. Run: python -m pip install -e '.[build]'"
+    throw "PyInstaller is missing. Run: python -m pip install -e '.[build,studio]'"
+}
+
+& $python -c "from PySide6.QtWebEngineWidgets import QWebEngineView"
+if ($LASTEXITCODE -ne 0) {
+    throw "Qt WebEngine is missing. Run: python -m pip install -e '.[build,studio]'"
 }
 
 $output = Join-Path $root "dist\windows-diagnostics"
@@ -41,6 +46,8 @@ $iconData = "$icon;assets"
     --icon $icon `
     --add-data $iconData `
     --add-data $extensionData `
+    --collect-all PySide6 `
+    --collect-all shiboken6 `
     --distpath $output `
     --workpath $work `
     --specpath $work `

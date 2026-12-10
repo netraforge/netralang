@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PROFILE_DEFAULTS = {
     "theme": "Netra Night (Default)",
@@ -28,6 +29,9 @@ DEFAULT_SETTINGS = {
     "github_gist_id": "",
     "last_modified": None,
     "workspace": "",
+    "recent_files": [],
+    "recent_workspaces": [],
+    "recent_urls": [],
 }
 
 PROFILE_KEYS = (
@@ -138,6 +142,21 @@ def _validate_settings(settings):
         raise ValueError("last_modified must be a timestamp string or null")
     if not isinstance(merged["workspace"], str) or len(merged["workspace"]) > 4096:
         raise ValueError("workspace must be a path string of at most 4096 characters")
+    for key in ("recent_files", "recent_workspaces", "recent_urls"):
+        entries = merged[key]
+        if not isinstance(entries, list) or len(entries) > 20:
+            raise ValueError(f"{key} must be a list with at most 20 entries")
+        for entry in entries:
+            if not isinstance(entry, str) or not entry or len(entry) > 4096:
+                raise ValueError(f"{key} entries must be non-empty strings")
+            if key == "recent_urls":
+                parsed = urlsplit(entry)
+                if parsed.scheme not in ("http", "https", "file"):
+                    raise ValueError("Recent URLs must use http, https, or file")
+                if parsed.scheme in ("http", "https") and (
+                    not parsed.netloc or parsed.username or parsed.password
+                ):
+                    raise ValueError("Recent web URLs must have a host and no credentials")
     return merged
 
 

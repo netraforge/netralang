@@ -22,13 +22,18 @@ netra --help
 For local development, install the project in editable mode with
 `python -m pip install -e .`.
 
+The embedded-browser Studio uses PySide6 WebEngine. Install the optional
+desktop extra with `python -m pip install -e ".[studio]"`; without it, the
+`netraforge` command continues to launch the legacy Tk Studio. The Qt Studio
+can also be built as a Windows app with the build and studio extras.
+
 ### Build and install the Windows desktop app
 
 On a Windows build machine with Python installed, build the standalone studio
 application (the installed app itself does not need Python):
 
 ```powershell
-python -m pip install -e ".[build]"
+python -m pip install -e ".[build,studio]"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1
 ```
 
@@ -56,16 +61,15 @@ print(greeting);
 Run the REPL with `netra`, or execute a source file with
 `netra run examples/hello.nt` (the legacy `python -m src.main` commands still
 work). Launch the desktop editor and runner with `netraforge` or
-`netra studio`. The studio
-includes file tabs and an explorer, save/format/run actions, selectable themes,
-line-number and live syntax diagnostics, and a local browser preview that can
-be stopped from the Terminal panel. Lexical, syntax, and runtime errors include
-one-based line and column coordinates; the editor highlights the source
-location.
+`netra studio`. The Qt Studio includes file tabs, a project explorer,
+save/run actions, workspace search, a welcome page with recent files and URLs,
+and an embedded browser for sign-in, web search, and Ask AI. The previous Tk
+Studio remains available with `python -m src.gui --legacy`, including its
+broader theme, snippet, settings-sync, and diagnostics tools.
 
 ### Language Lens
 
-NetraForge Studio can translate a file's NetraLang keywords between English,
+The legacy Tk Studio can translate a file's NetraLang keywords between English,
 Kinyarwanda, and French. Choose **Language → Language Lens...**, select the
 target profile, and the editor converts the keywords while leaving identifiers
 and quoted text intact. The selected profile is updated so the translated
@@ -122,17 +126,22 @@ details.
 The experimental C backend is in `netra_c`; it compiles a documented subset
 of the language through generated C and GCC. Launch the same desktop studio
 through `python -m src.ide.studio`. Extension manifests are discovered by
-`src.ide.plugin_manager`; extension code is not executed automatically.
-Studio preferences are available from the bottom of the Explorer sidebar and
-persist in `~/.netralang_studio.json`. They include layout density, editor
-preferences, named profiles, searchable custom code snippets, a
+`src.ide.plugin_manager`; extension code is not executed automatically. The
+manifest browser and language translation controls are available in the legacy
+Tk Studio.
+Legacy Studio preferences are available from the bottom of the Explorer
+sidebar and persist in `~/.netralang_studio.json`. They include layout density,
+editor preferences, named profiles, searchable custom code snippets, a
 keyboard-shortcut guide, and an extension manifest browser. The Snippet Studio
 filters by name or source, previews line counts, and inserts at the cursor or
-replaces selected editor text. Zoom the editor with Ctrl++ / Ctrl+-; the status
-bar tracks the current line and column. Restart Studio from Settings to relaunch
-the current workspace after updates.
+replaces selected editor text.
 
-Settings sync is opt-in. To use it, register a GitHub OAuth App with device
+The Qt Studio keeps website sessions in a local WebEngine profile; NetraLang
+does not read or synchronize passwords or browser cookies. Recent files and
+URLs are also local-only. Each successful project run updates a persistent
+local preview URL, which remains available from the welcome page.
+
+The legacy Tk Studio's settings sync is opt-in. To use it, register a GitHub OAuth App with device
 flow enabled, enter its public client ID in Studio Settings, enable Gist sync,
 and choose **Sync Now**. Studio requests the `gist` permission and creates a
 private Gist. Settings and snippets are compared by modification time; a new
