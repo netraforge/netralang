@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="NetraForge builds NetraLang, a multilingual programming language and desktop studio.">
+  <title>NetraForge — Build beyond language barriers</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #080d19;
+      color: #e6edf7;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; line-height: 1.65; }
+    a { color: #94b5ff; }
+    .wrap { width: min(1080px, calc(100% - 40px)); margin: 0 auto; }
+    header { border-bottom: 1px solid #263349; }
+    nav { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { color: #fff; font-weight: 750; font-size: 1.2rem; text-decoration: none; letter-spacing: .02em; }
+    nav a:not(.brand) { margin-left: 22px; text-decoration: none; color: #b7c5d9; }
+    .hero { padding: 104px 0 96px; }
+    .eyebrow { color: #8daeff; text-transform: uppercase; font-size: .78rem; font-weight: 700; letter-spacing: .16em; }
+    h1 { max-width: 760px; margin: 14px 0 20px; font-size: clamp(2.6rem, 7vw, 5rem); line-height: 1.05; letter-spacing: -.055em; }
+    .hero p { max-width: 680px; color: #aab8cc; font-size: 1.15rem; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 30px; }
+    .button { display: inline-block; padding: 10px 16px; border: 1px solid #344562; border-radius: 8px; color: #fff; text-decoration: none; font-weight: 650; }
+    .button.primary { border-color: #3671f3; background: #2454df; }
+    section { padding: 68px 0; border-top: 1px solid #263349; }
+    h2 { margin: 0 0 12px; font-size: 2rem; letter-spacing: -.03em; }
+    .intro { max-width: 700px; color: #aab8cc; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; margin-top: 28px; }
+    article { padding: 22px; border: 1px solid #263349; border-radius: 12px; background: #111827; }
+    article h3 { margin: 0 0 8px; }
+    article p { margin: 0; color: #aab8cc; }
+    .code { overflow-x: auto; padding: 20px; border: 1px solid #263349; border-radius: 10px; background: #050914; color: #c8d7f0; }
+    footer { padding: 28px 0; border-top: 1px solid #263349; color: #93a2b8; font-size: .92rem; }
+    @media (max-width: 520px) {
+      nav { align-items: flex-start; flex-direction: column; padding: 16px 0; }
+      nav a:not(.brand) { margin: 0 16px 0 0; }
+      .hero { padding: 72px 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav class="wrap" aria-label="Main navigation">
+      <a class="brand" href="#home">NETRAFORGE</a>
+      <div>
+        <a href="#work">What we build</a>
+        <a href="#language">NetraLang</a>
+        <a href="language-spec.md">Documentation</a>
+      </div>
+    </nav>
+  </header>
+  <main id="home">
+    <div class="wrap hero">
+      <div class="eyebrow">A language studio for everyone</div>
+      <h1>Build beyond language barriers.</h1>
+      <p>NetraForge is creating NetraLang: an approachable programming language and desktop studio that brings multilingual keywords, a Python reference interpreter, and hands-on language tooling together.</p>
+      <div class="actions">
+        <a class="button primary" href="language-spec.md">Explore NetraLang</a>
+        <a class="button" href="#work">See what we build</a>
+      </div>
+    </div>
+    <section id="work">
+      <div class="wrap">
+        <div class="eyebrow">Our work</div>
+        <h2>Small language, growing toolkit.</h2>
+        <p class="intro">NetraForge brings the interpreter, editor, and experiments into one open project. The focus is learning, experimentation, and making code more approachable across languages.</p>
+        <div class="grid">
+          <article>
+            <h3>Language and interpreter</h3>
+            <p>A tree-walking Python reference interpreter with functions, closures, lexical scopes, expressions, and translated keyword profiles.</p>
+          </article>
+          <article>
+            <h3>NetraLang Studio</h3>
+            <p>A desktop editor with file tabs, workspace browsing, formatting, themes, output panels, and a local browser preview.</p>
+          </article>
+          <article>
+            <h3>Runtime experiments</h3>
+            <p>An experimental C backend compiles a documented subset. Ruby and C++ remain exploratory placeholders rather than production runtimes.</p>
+          </article>
+          <article>
+            <h3>Extensions</h3>
+            <p>Studio extension manifests can be discovered and validated without automatically executing extension code.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section id="language">
+      <div class="wrap">
+        <div class="eyebrow">Get started</div>
+        <h2>Try a NetraLang program.</h2>
+        <p class="intro">Install the Python package after it has been published to PyPI, then run a source file or open the studio.</p>
+        <pre class="code"><code>python -m pip install netralang
+netra run examples/hello.nt
+netraforge</code></pre>
+        <p class="intro">The built-in keyword profiles are English, Kinyarwanda, and French. NetraLang is an experimental project; see the <a href="language-spec.md">language specification</a> and <a href="roadmap.md">roadmap</a> for current scope.</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">NetraForge · Building NetraLang and its tools, one step at a time.</div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,11 @@
+let x = 10;
+let y = x + 5;
+fn add(a, b) {
+  return a + b;
+}
+
+if x < y {
+  add(x, y);
+} else {
+  0;
+}

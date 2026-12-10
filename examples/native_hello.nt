@@ -1,0 +1,4 @@
+let greeting = "Hello, NetraLang!";
+let answer = 20 + 22;
+print(greeting);
+print(answer);

@@ -1,0 +1,6 @@
+{
+  "name": "hello_ext",
+  "version": "0.1.0",
+  "description": "Example extension manifest for NetraLang Studio.",
+  "api_version": 1
+}
