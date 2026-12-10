@@ -27,7 +27,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller is missing. Run: python -m pip install -e '.[build]'"
 }
 
-$output = Join-Path $root "dist\windows-language-lens"
+$output = Join-Path $root "dist\windows-diagnostics"
 $work = Join-Path $root "build\pyinstaller"
 New-Item -ItemType Directory -Force -Path $output, $work | Out-Null
 $extensionData = "$extensions;extensions"

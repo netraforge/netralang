@@ -1,5 +1,5 @@
 param(
-    [string]$SourceExe = (Join-Path $PSScriptRoot "..\..\dist\windows-language-lens\NetraForge.exe"),
+    [string]$SourceExe = (Join-Path $PSScriptRoot "..\..\dist\windows-diagnostics\NetraForge.exe"),
     [switch]$Uninstall,
     [switch]$NoDesktopShortcut
 )

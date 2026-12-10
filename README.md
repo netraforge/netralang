@@ -32,7 +32,7 @@ python -m pip install -e ".[build]"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\windows\build.ps1
 ```
 
-This creates `dist\windows-language-lens\NetraForge.exe`. To install it for the current
+This creates `dist\windows-diagnostics\NetraForge.exe`. To install it for the current
 Windows user and create a Start Menu shortcut plus a desktop shortcut, run:
 
 ```powershell
