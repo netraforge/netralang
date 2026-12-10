@@ -64,8 +64,11 @@ work). Launch the desktop editor and runner with `netraforge` or
 `netra studio`. The Qt Studio includes file tabs, a project explorer,
 save/run actions, workspace search, a welcome page with recent files and URLs,
 and an embedded browser for sign-in, web search, and Ask AI. The previous Tk
-Studio remains available with `python -m src.gui --legacy`, including its
-broader theme, snippet, settings-sync, and diagnostics tools.
+Studio remains available with `python -m src.gui --legacy`. Both studios offer
+a searchable Snippet Studio with built-in/custom filters, source preview, and
+editor insertion; the Qt Studio also supports creating, editing, and deleting
+custom snippets. The legacy Tk Studio retains its broader theme, settings-sync,
+diagnostics, and extension tools.
 
 ### Language Lens
 
